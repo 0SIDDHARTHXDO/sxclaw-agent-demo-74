@@ -89,11 +89,11 @@ jobs:
            if [ "$r" = django ]; then
            export SOURCE=$'django/utils/duration.py\ndjango/utils/hashable.py'
            export TESTS=$'qa_settings.py\ntests/utils_tests/test_duration.py\ntests/utils_tests/test_hashable.py'
-           export TASK=
+           export TASK='Repair only the named production files. Keep public APIs and imports unchanged. For duration.py use one million microseconds per second and keep negative values. For hashable.py sort dictionary items recursively. For isSaturday use getDay() equals 6 and for isSunday use getDay() equals 0.'
            else
            export SOURCE=$'src/isSaturday/index.ts\nsrc/isSunday/index.ts'
            export TESTS='qa_calendar.mjs'
-           export TASK=
+           export TASK='Repair only the named production files. Keep public APIs and imports unchanged. For duration.py use one million microseconds per second and keep negative values. For hashable.py sort dictionary items recursively. For isSaturday use getDay() equals 6 and for isSunday use getDay() equals 0.'
            fi
 
           echo "Tracked files: $(git ls-files | wc -l)"
@@ -142,3 +142,4 @@ jobs:
           console.log('Held-out dates passed: 10001')
           JS
           fi
+
