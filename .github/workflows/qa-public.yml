@@ -1,0 +1,144 @@
+name: Public regression checks
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  repair:
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [django, date-fns]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Load pinned CPU inference tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          curl -fsSL --max-time 100 --retry 1 -o cpu.tgz https://github.com/ggml-org/llama.cpp/releases/download/b13774/llama-b13774-bin-ubuntu-x64.tar.gz
+          echo "3f7482989272498f94dd3759f2fd598a26a870082182c38808f1c4467baf80da  cpu.tgz" | sha256sum -c -
+          mkdir cpu
+          tar xzf cpu.tgz -C cpu --strip-components=1
+          curl -fsSL --max-time 130 --retry 1 -o model.gguf 'https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/f74adce6aa16316c625447af059dbebe4983757c/qwen2.5-coder-3b-instruct-q4_k_m.gguf?download=true'
+          echo "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7  model.gguf" | sha256sum -c -
+      - name: Verify public source and evaluate isolated repairs
+        env:
+          r: ${{ matrix.project }}
+        run: |
+          set -eu
+          base="$RUNNER_TEMP/upstream"
+          if [ "$r" = django ]; then
+           git clone -q --depth 1 --branch 5.2.1 https://github.com/django/django.git "$base"
+           cd "$base"
+           test "$(git rev-parse HEAD)" = bc833e8883db4a333a6485d91637b78c85e2b13b
+           printf '%s\n' 'asgiref==3.9.1 --hash=sha256:f3bba7092a48005b5f5bacd747d36ee4a5a61f4a269a6df590b43144355ebd2c' 'sqlparse==0.5.3 --hash=sha256:cf2196ed3418f3ba5de6af7e82c694a9fbdbfecccdfc72e281548517081f16ca' > "$RUNNER_TEMP/qa.txt"
+           python3 -m pip install --target . --no-deps --only-binary :all: --require-hashes -r "$RUNNER_TEMP/qa.txt"
+          cat > qa_settings.py <<'PY'
+          from django.conf import settings
+          if not settings.configured:
+              settings.configure(DATABASES={'default':{'ENGINE':'django.db.backends.sqlite3','NAME':':memory:'}}, SECRET_KEY="qa")
+          PY
+          git add -- qa_settings.py
+          docker run --rm --network none --read-only -v "$PWD:/project:ro" -w /project python:3.12-alpine python -m unittest qa_settings.py tests/utils_tests/test_duration.py tests/utils_tests/test_hashable.py
+          python3 - <<'PY'
+          from pathlib import Path
+          for name,a,b in [('duration','* 1000000 + delta.microseconds','* 1000 + delta.microseconds'),('hashable','sorted(value.items())','value.items()')]:
+              p=Path('django/utils/'+name+'.py')
+              text=p.read_text()
+              assert a in text
+              p.write_text(text.replace(a,b))
+          PY
+          git add -- django/utils/duration.py django/utils/hashable.py
+          git -c user.name='SXCLAW Lab' -c user.email='lab@localhost' commit -qm 'Local regression test for duration and dictionary ordering'
+
+          else
+           git clone -q --depth 1 --branch v4.1.0 https://github.com/date-fns/date-fns.git "$base"
+           cd "$base"
+           test "$(git rev-parse HEAD)" = 313b902b9a72c64501074db9bc2b9897d2db5140
+          cat > qa_calendar.mjs <<'JS'
+          import {registerHooks} from "node:module";
+          import assert from "node:assert/strict";
+          import {test} from "node:test";
+          registerHooks({resolve(specifier,ctx,next) {
+            if (specifier.startsWith(".") && specifier.endsWith(".js")) return next(specifier.slice(0,-3)+".ts",ctx);
+            return next(specifier,ctx)
+          }});
+          const {isSaturday}=await import("./src/isSaturday/index.ts");
+          const {isSunday}=await import("./src/isSunday/index.ts");
+          const {isWeekend}=await import("./src/isWeekend/index.ts");
+          for (let day=0;day<7;day++) {
+            const date=new Date(2024,0,7+day);
+            test("Saturday "+day,()=>assert.equal(isSaturday(date),day===6));
+            test("Sunday "+day,()=>assert.equal(isSunday(date),day===0));
+            test("Weekend "+day,()=>assert.equal(isWeekend(date),isSaturday(date)||isSunday(date)));
+          }
+          JS
+          git add -- qa_calendar.mjs
+          docker run --rm --network none --read-only -v "$PWD:/project:ro" -w /project node:22-alpine node --experimental-strip-types --test qa_calendar.mjs > "$RUNNER_TEMP/calendar-baseline.txt" || { head -30 "$RUNNER_TEMP/calendar-baseline.txt";exit 1; }
+          tail -10 "$RUNNER_TEMP/calendar-baseline.txt"
+          sed -i 's/getDay() === 6/getDay() === 5/' src/isSaturday/index.ts
+          sed -i 's/getDay() === 0/getDay() === 1/' src/isSunday/index.ts
+          git add -- src/isSaturday/index.ts src/isSunday/index.ts
+          git -c user.name='SXCLAW Lab' -c user.email='lab@localhost' commit -qm 'Local calendar regression test'
+
+          fi
+           if [ "$r" = django ]; then
+           export SOURCE=$'django/utils/duration.py\ndjango/utils/hashable.py'
+           export TESTS=$'qa_settings.py\ntests/utils_tests/test_duration.py\ntests/utils_tests/test_hashable.py'
+           export TASK='Repair two regressions. Convert timedelta days, seconds and microseconds to the total number of microseconds, preserving negative deltas. For make_hashable ensure equivalent dictionaries produce the same tuple even with different insertion order, recursively. Keep public names, imports and all unrelated functions unchanged.'
+           else
+           export SOURCE=$'src/isSaturday/index.ts\nsrc/isSunday/index.ts'
+           export TESTS='qa_calendar.mjs'
+           export TASK='Fix the day-of-week checks in isSaturday and isSunday for the JavaScript Date.getDay convention. Keep all comments, imports and the existing TypeScript API.'
+           fi
+
+          echo "Tracked files: $(git ls-files | wc -l)"
+          echo "Public source: $r @ $(git rev-parse HEAD^)" >> "$GITHUB_STEP_SUMMARY"
+          python3 -I - <<'CHECK'
+          import textwrap,pathlib,os
+          body=(pathlib.Path(os.environ['GITHUB_WORKSPACE'])/'.github/workflows/sxclaw-multi.yml').read_text().split("<<'PY'\n")[1].split("          PY\n")[0]
+          exec(compile(textwrap.dedent(body),'worker','exec'))
+          CHECK
+          git diff --check
+          test "$(git diff --name-only | sort)" = "$(echo "$SOURCE" | sort)"
+          git diff --stat
+          limits=(--rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user=65534:65534 --pids-limit 96 --memory 768m -v "$PWD:/project:ro" -w /project)
+          if [ "$r" = django ]; then
+           docker run "${limits[@]}" python:3.12-alpine timeout 55 python - <<'PY'
+          from itertools import permutations
+          from datetime import timedelta
+          from django.utils.duration import duration_microseconds
+          from django.utils.hashable import make_hashable
+          for i in range(-5000,5001):
+              d=timedelta(days=i, seconds=7*i, microseconds=i*13)
+              assert duration_microseconds(d)==d//timedelta(microseconds=1)
+          for keys in permutations('abcdef'):
+              assert make_hashable(dict.fromkeys(keys,[1,2]))==tuple((k,(1,2)) for k in 'abcdef')
+          print("Held-out duration and dictionary cases passed: 10721")
+          PY
+          else
+           docker run "${limits[@]}" node:22-alpine timeout 55 node --experimental-strip-types --input-type=module - <<'JS'
+          import {registerHooks} from "node:module";
+          import assert from "node:assert/strict";
+          import {test} from "node:test";
+          registerHooks({resolve(specifier,ctx,next) {
+            if (specifier.startsWith(".") && specifier.endsWith(".js")) return next(specifier.slice(0,-3)+".ts",ctx);
+            return next(specifier,ctx)
+          }});
+          const {isSaturday}=await import("./src/isSaturday/index.ts");
+          const {isSunday}=await import("./src/isSunday/index.ts");
+          const {isWeekend}=await import("./src/isWeekend/index.ts");
+
+          for(let i=-5000;i<=5000;i++){
+            const d=new Date(2000,0,i);
+            assert.equal(isSaturday(d),d.getDay()===6);
+            assert.equal(isSunday(d),d.getDay()===0);
+            assert.equal(isWeekend(d),[0,6].includes(d.getDay()));
+          }
+          console.log('Held-out dates passed: 10001')
+          JS
+          fi
